@@ -1,7 +1,7 @@
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 
-import { locateClaimSpans, type ClaimTextSpan } from "@/lib/claim-spans";
+import { locateClaimSpans, type ClaimTextSpan } from "./claim-spans.ts";
 
 const claimSchema = z.object({
   claim_text: z.string().min(1),
@@ -39,30 +39,61 @@ export type Verification = z.infer<typeof verificationSchema>;
 export type Classification = Verification["classification"];
 
 export class SecondOpinionError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly details?: unknown;
+
   constructor(
-    public readonly status: number,
-    public readonly code: string,
+    status: number,
+    code: string,
     message: string,
-    public readonly details?: unknown,
+    details?: unknown,
   ) {
     super(message);
     this.name = "SecondOpinionError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
   }
 }
 
 function getGemini() {
   const apiKey = process.env.GEMINI_API_KEY;
-  const model = process.env.GEMINI_MODEL;
+  const model = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
-  if (!apiKey || !model) {
+  if (!apiKey) {
     throw new SecondOpinionError(
       500,
       "SERVER_NOT_CONFIGURED",
-      "GEMINI_API_KEY and GEMINI_MODEL must be configured on the server.",
+      "GEMINI_API_KEY must be configured on the server.",
     );
   }
 
   return { ai: new GoogleGenAI({ apiKey }), model };
+}
+
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  primaryModel: string,
+  params: any
+) {
+  const models = [primaryModel, "gemini-3.8-flash", "gemini-3.5-flash-lite"].filter(
+    (m, idx, arr) => m && arr.indexOf(m) === idx
+  );
+
+  let lastError: any = null;
+  for (const m of models) {
+    try {
+      return await ai.models.generateContent({
+        ...params,
+        model: m,
+      });
+    } catch (err: any) {
+      lastError = err;
+      console.warn(`Model ${m} failed, trying fallback:`, err?.message || err);
+    }
+  }
+  throw lastError;
 }
 
 export async function extractClaims(
@@ -79,8 +110,7 @@ export async function extractClaims(
     let responseText: string;
 
     try {
-      const response = await ai.models.generateContent({
-        model,
+      const response = await generateWithFallback(ai, model, {
         contents: `Extract every factual claim made in the AI answer below.
 
 Rules:
@@ -194,8 +224,7 @@ export async function verifyClaim(
   let responseText: string;
 
   try {
-    const response = await ai.models.generateContent({
-      model,
+    const response = await generateWithFallback(ai, model, {
       contents: `Classify the factual claim using only the supplied source text.
 
 Classification rules:
